@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rastreador de mão</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8eef2;--txt:#10222e;--painel:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1b24;--txt:#e4f1f7;--painel:#172c39}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--txt);font:16px system-ui,sans-serif;max-width:900px;margin-inline:auto}
+h1{font-size:1.5rem;margin:0 0 12px}
+#palco{position:relative;background:#000;border-radius:12px;overflow:hidden;min-height:240px}
+video{display:block;width:100%;transform:scaleX(-1)}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+button{font:inherit;padding:10px 18px;border:0;border-radius:8px;background:#0a7ea4;color:#fff;margin:12px 8px 0 0}
+button:disabled{opacity:.5}
+#info{background:var(--painel);color:var(--txt);padding:12px;border-radius:8px;margin-top:12px;white-space:pre-line}
+</style>
+</head>
+<body>
+<h1>Rastreador de mão</h1>
+<div id="palco"><video id="video" autoplay muted playsinline></video><canvas id="tela"></canvas></div>
+<button id="ligar" disabled>Ligar câmera</button><button id="trocar" disabled>Trocar câmera</button>
+<div id="info" role="status">Carregando o modelo… (precisa de internet)</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('video'), tela = $('tela'), ctx = tela.getContext('2d');
+const info = $('info'), ligar = $('ligar'), trocar = $('trocar');
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const OSSOS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+let detector, stream, frente = true, ultimo = -1, rodando = false;
+
+try {
+  const { HandLandmarker, FilesetResolver } = await import(CDN + '/vision_bundle.mjs');
+  const arquivos = await FilesetResolver.forVisionTasks(CDN + '/wasm');
+  const criar = delegate => HandLandmarker.createFromOptions(arquivos, {
+    baseOptions: {
+      modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+      delegate
+    },
+    runningMode: 'VIDEO', numHands: 2
+  });
+  try { detector = await criar('GPU'); } catch { detector = await criar('CPU'); }
+  ligar.disabled = false;
+  info.textContent = 'Pronto. Toque em "Ligar câmera".';
+} catch (e) {
+  info.textContent = 'Não foi possível carregar o modelo. Verifique a internet e recarregue.\n' + e.message;
+}
+
+async function abrirCamera() {
+  try {
+    stream?.getTracks().forEach(t => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: frente ? 'user' : 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
+    });
+    video.srcObject = stream;
+    await video.play();
+    const espelho = frente ? 'scaleX(-1)' : 'none';
+    video.style.transform = espelho;
+    trocar.disabled = false;
+    ligar.disabled = true;
+    info.textContent = 'Mostre a mão para a câmera.';
+    if (!rodando) { rodando = true; requestAnimationFrame(quadro); }
+  } catch (e) {
+    ligar.disabled = false;
+    info.textContent = 'A câmera não abriu (' + e.name + '). Permita o acesso e abra este arquivo direto no Chrome, Edge ou Firefox.';
+  }
+}
+
+// Um dedo está esticado se a ponta está mais longe do pulso que a junta do meio
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+function analisar(p) {
+  const dedos = [[8,6],[12,10],[16,14],[20,18]].filter(([ponta, meio]) => dist(p[ponta], p[0]) > dist(p[meio], p[0])).length;
+  const polegar = dist(p[4], p[17]) > dist(p[2], p[17]) * 1.15 ? 1 : 0;
+  const pinca = dist(p[4], p[8]) < dist(p[0], p[9]) * 0.3;
+  const total = dedos + polegar;
+  const gesto = pinca ? 'pinça' : total === 0 ? 'punho fechado' : total === 5 ? 'mão aberta' : total + ' dedo(s)';
+  return { gesto, pinca };
+}
+
+function quadro() {
+  requestAnimationFrame(quadro);
+  if (video.readyState < 2 || video.currentTime === ultimo) return;
+  ultimo = video.currentTime;
+  const w = video.videoWidth, h = video.videoHeight;
+  if (tela.width !== w || tela.height !== h) { tela.width = w; tela.height = h; }
+  const r = detector.detectForVideo(video, performance.now());
+  ctx.clearRect(0, 0, w, h);
+  const linhas = r.landmarks.map((p, i) => {
+    const pt = p.map(q => [(frente ? 1 - q.x : q.x) * w, q.y * h]);
+    const { gesto, pinca } = analisar(p.map(q => ({ x: q.x * w, y: q.y * h, z: q.z * w })));
+    ctx.strokeStyle = i ? '#ffb000' : '#00e0ff';
+    ctx.lineWidth = w / 200;
+    ctx.beginPath();
+    for (const [a, b] of OSSOS) { ctx.moveTo(...pt[a]); ctx.lineTo(...pt[b]); }
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    for (const [x, y] of pt) { ctx.beginPath(); ctx.arc(x, y, w / 180, 0, 7); ctx.fill(); }
+    if (pinca) {
+      ctx.beginPath();
+      ctx.arc((pt[4][0] + pt[8][0]) / 2, (pt[4][1] + pt[8][1]) / 2, w / 40, 0, 7);
+      ctx.fillStyle = '#ff3d7f'; ctx.fill();
+    }
+    return `Mão ${i + 1}: ${gesto} | indicador em x=${Math.round(pt[8][0])}, y=${Math.round(pt[8][1])}`;
+  });
+  info.textContent = linhas.join('\n') || 'Nenhuma mão detectada.';
+}
+
+ligar.onclick = () => { ligar.disabled = true; abrirCamera(); };
+trocar.onclick = () => { frente = !frente; abrirCamera(); };
+</script>
+</body>
+</html>
